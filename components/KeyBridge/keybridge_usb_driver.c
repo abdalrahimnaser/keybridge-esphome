@@ -713,7 +713,10 @@ static bool claim_hid_interfaces(void) {
             }
             cur = (const usb_intf_desc_t *)(p + offset);
             have_ep = false;
-            if (cur->bInterfaceClass != USB_CLASS_HID || cur->bInterfaceProtocol == 0x02) {
+            // Boot-mouse interfaces are polled too (their reports just have no bindings).
+            // Some keypads stop responding ~40s after enumeration if any interface goes
+            // unpolled, which is how desktop OSes always treat them.
+            if (cur->bInterfaceClass != USB_CLASS_HID) {
                 cur = NULL;
             }
         } else if (cur && type == USB_B_DESCRIPTOR_TYPE_ENDPOINT && len >= 7) {
@@ -741,7 +744,7 @@ static bool claim_hid_interfaces(void) {
     }
 
     if (s_nifaces == 0) {
-        ESP_LOGW(TAG, "no HID input interfaces (mouse-only interfaces are skipped)");
+        ESP_LOGW(TAG, "no HID input interfaces");
         return false;
     }
 
