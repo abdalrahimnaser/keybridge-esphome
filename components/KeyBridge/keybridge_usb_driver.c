@@ -33,6 +33,7 @@ static const char *TAG = "KeyBridge HID";
 
 #define WORK_SETUP 1
 #define WORK_TEARDOWN 2
+#define WORK_RECOVER 3
 
 #define FLD_ARRAY (1u << 0)
 #define FLD_VARIABLE (1u << 1)
@@ -61,6 +62,7 @@ typedef struct {
     bool uses_report_id;
     usb_transfer_t *in;
     int error_count;
+    bool needs_recover;
     hid_field_t fields[HID_MAX_FIELDS];
     int nfields;
 } hid_iface_t;
@@ -76,6 +78,7 @@ static usb_transfer_t *s_ctrl;
 static hid_iface_t s_ifaces[HID_MAX_IF];
 static int s_nifaces;
 static bool s_gone;
+static bool s_err_teardown; // teardown caused by IN errors; device is probably still attached
 static bool s_busy_setup;
 static int s_inflight;
 static uint32_t s_held[HID_MAX_HELD];
@@ -710,7 +713,10 @@ static bool claim_hid_interfaces(void) {
             }
             cur = (const usb_intf_desc_t *)(p + offset);
             have_ep = false;
-            if (cur->bInterfaceClass != USB_CLASS_HID || cur->bInterfaceProtocol == 0x02) {
+            // Boot-mouse interfaces are polled too (their reports just have no bindings).
+            // Some keypads stop responding ~40s after enumeration if any interface goes
+            // unpolled, which is how desktop OSes always treat them.
+            if (cur->bInterfaceClass != USB_CLASS_HID) {
                 cur = NULL;
             }
         } else if (cur && type == USB_B_DESCRIPTOR_TYPE_ENDPOINT && len >= 7) {
@@ -738,7 +744,7 @@ static bool claim_hid_interfaces(void) {
     }
 
     if (s_nifaces == 0) {
-        ESP_LOGW(TAG, "no HID input interfaces (mouse-only interfaces are skipped)");
+        ESP_LOGW(TAG, "no HID input interfaces");
         return false;
     }
 
@@ -864,10 +870,16 @@ static void in_complete_cb(usb_transfer_t *xfer) {
     iface->error_count++;
     ESP_LOGE(TAG, "IN failed IF %u status=%d retry %d/%d", iface->if_number, xfer->status,
              iface->error_count, HID_IN_RETRY_MAX);
-    if (iface->error_count < HID_IN_RETRY_MAX && submit_in(iface)) {
+    // A failed transfer leaves the pipe halted, so resubmitting straight away always
+    // fails. Let the worker halt/flush/clear the endpoint, then resubmit.
+    if (iface->error_count < HID_IN_RETRY_MAX) {
+        iface->needs_recover = true;
+        uint8_t cmd = WORK_RECOVER;
+        xQueueSend(s_work_q, &cmd, 0);
         xSemaphoreGive(s_mu);
         return;
     }
+    s_err_teardown = true;
     if (s_inflight <= 0 && !s_busy_setup) {
         uint8_t cmd = WORK_TEARDOWN;
         xQueueSend(s_work_q, &cmd, 0);
@@ -927,6 +939,41 @@ static void worker_task(void *arg) {
         if (cmd == WORK_TEARDOWN) {
             xSemaphoreTake(s_mu, portMAX_DELAY);
             teardown_locked();
+            bool cycle = s_err_teardown;
+            s_err_teardown = false;
+            xSemaphoreGive(s_mu);
+            if (cycle) {
+                // The device is still attached but no longer responding (e.g. it reset
+                // itself back to address 0), so no NEW_DEV event will ever arrive again.
+                // Cycle root port power to force a bus reset and a fresh enumeration.
+                ESP_LOGW(TAG, "IN errors exhausted: cycling root port to re-enumerate");
+                esp_err_t e1 = usb_host_lib_set_root_port_power(false);
+                vTaskDelay(pdMS_TO_TICKS(500));
+                esp_err_t e2 = usb_host_lib_set_root_port_power(true);
+                ESP_LOGW(TAG, "root port cycle: off=%s on=%s", esp_err_to_name(e1), esp_err_to_name(e2));
+            }
+            continue;
+        }
+        if (cmd == WORK_RECOVER) {
+            xSemaphoreTake(s_mu, portMAX_DELAY);
+            for (int n = 0; n < s_nifaces; n++) {
+                hid_iface_t *iface = &s_ifaces[n];
+                if (!iface->needs_recover) {
+                    continue;
+                }
+                iface->needs_recover = false;
+                if (s_gone || s_dev == NULL || iface->in == NULL) {
+                    continue;
+                }
+                usb_host_endpoint_halt(s_dev, iface->ep_addr);
+                usb_host_endpoint_flush(s_dev, iface->ep_addr);
+                esp_err_t err = usb_host_endpoint_clear(s_dev, iface->ep_addr);
+                ESP_LOGW(TAG, "IF %u endpoint recovery: %s", iface->if_number, esp_err_to_name(err));
+                if (!submit_in(iface) && s_inflight <= 0 && !s_busy_setup) {
+                    uint8_t td = WORK_TEARDOWN;
+                    xQueueSend(s_work_q, &td, 0);
+                }
+            }
             xSemaphoreGive(s_mu);
             continue;
         }
